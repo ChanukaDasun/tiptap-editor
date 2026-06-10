@@ -1,6 +1,7 @@
 import os
 import json
 import time
+from urllib.parse import quote
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -54,7 +55,7 @@ async def upload_file(file: UploadFile = File(...)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save file: {str(e)}")
 
-    url = f"http://localhost:8000/uploads/{safe_filename}"
+    url = f"http://localhost:8000/uploads/{quote(safe_filename)}"
     return {
         "url": url,
         "filename": safe_filename,
@@ -65,7 +66,7 @@ async def upload_file(file: UploadFile = File(...)):
 @app.post("/api/draft")
 async def save_draft(draft: dict):
     """
-    Saves the editor content (markdown, html, updatedAt) locally to draft.json.
+    Saves the editor content (markdown, updatedAt) locally to draft.json.
     """
     try:
         with open(DRAFT_FILE_PATH, "w", encoding="utf-8") as f:
@@ -88,7 +89,6 @@ async def get_draft():
             raise HTTPException(status_code=500, detail=f"Failed to read draft: {str(e)}")
     return {
         "markdown": "",
-        "html": "",
         "updatedAt": ""
     }
 

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
-import { EditorContent, useEditor } from "@tiptap/react";
+import { EditorContent, useEditor, FloatingMenu } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Image from "@tiptap/extension-image";
 import Link from "@tiptap/extension-link";
@@ -17,12 +17,21 @@ const AUTO_SAVE_DELAY_MS = 1500;
 
 type SavedDraft = {
   markdown: string;
-  html: string;
   updatedAt: string;
 };
 
 function markdownToHtml(markdown: string) {
-  return marked.parse(markdown, { breaks: true }) as string;
+  // Encode spaces in image URLs so `marked` can properly parse them as <img> tags.
+  // Without this, URLs with spaces (e.g. "Screenshot 2026-03-27.png") break image parsing
+  // because `marked` treats spaces as URL delimiters.
+  const preprocessed = markdown.replace(
+    /!\[([^\]]*)\]\(([^)]+)\)/g,
+    (_, alt, url) => {
+      const encodedUrl = url.replace(/ /g, "%20");
+      return `![${alt}](${encodedUrl})`;
+    }
+  );
+  return marked.parse(preprocessed, { breaks: true }) as string;
 }
 
 function htmlToMarkdown(html: string) {
@@ -78,6 +87,7 @@ export default function MarkdownEditor() {
   );
   const [savedAt, setSavedAt] = useState<string | null>(null);
   const [downloadedFilename, setDownloadedFilename] = useState("edited-draft.md");
+  const [isBlockMenuOpen, setIsBlockMenuOpen] = useState(false);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isRestoringRef = useRef(false);
 
@@ -89,7 +99,7 @@ export default function MarkdownEditor() {
     // localStorage
     window.localStorage.setItem(
       STORAGE_KEY,
-      JSON.stringify({ markdown, html: editorHtml, updatedAt } satisfies SavedDraft)
+      JSON.stringify({ markdown, updatedAt } satisfies SavedDraft)
     );
 
     // Server
@@ -97,7 +107,7 @@ export default function MarkdownEditor() {
       await fetch(`${API_BASE}/api/draft`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ markdown, html: editorHtml, updatedAt }),
+        body: JSON.stringify({ markdown, updatedAt }),
       });
     } catch (err) {
       console.error("Auto-save to server failed:", err);
@@ -129,19 +139,29 @@ export default function MarkdownEditor() {
       attributes: {
         class: "tiptap-editor",
       },
-    },
-    onUpdate: ({ editor: e }) => {
-      // Skip auto-save while we are restoring a draft into the editor
-      if (isRestoringRef.current) return;
-
-      if (autoSaveTimerRef.current) {
-        clearTimeout(autoSaveTimerRef.current);
-      }
-      autoSaveTimerRef.current = setTimeout(() => {
-        const html = e.getHTML();
-        persistDraft(html);
-        setStatusMessage("Draft auto-saved.");
-      }, AUTO_SAVE_DELAY_MS);
+      handleDrop: function(view, event, slice, moved) {
+        if (!moved && event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0]) {
+          const file = event.dataTransfer.files[0];
+          if (file.type.startsWith('image/')) {
+            event.preventDefault();
+            const coordinates = view.posAtCoords({ left: event.clientX, top: event.clientY });
+            handleImageFile(file, coordinates?.pos);
+            return true;
+          }
+        }
+        return false;
+      },
+      handlePaste: function(view, event, slice) {
+        if (event.clipboardData && event.clipboardData.files && event.clipboardData.files[0]) {
+          const file = event.clipboardData.files[0];
+          if (file.type.startsWith('image/')) {
+            event.preventDefault();
+            handleImageFile(file);
+            return true;
+          }
+        }
+        return false;
+      },
     },
   });
 
@@ -153,9 +173,8 @@ export default function MarkdownEditor() {
         const response = await fetch(`${API_BASE}/api/draft`);
         if (response.ok) {
           const data = await response.json();
-          if (data.html || data.markdown) {
-            // Prefer stored HTML (lossless) over re-parsing markdown
-            const content = data.html || markdownToHtml(data.markdown);
+          if (data.markdown) {
+            const content = markdownToHtml(data.markdown);
             editor?.commands.setContent(content);
             setMarkdownInput(data.markdown || "");
             setSavedAt(data.updatedAt);
@@ -174,8 +193,8 @@ export default function MarkdownEditor() {
       if (localDraft) {
         try {
           const data: SavedDraft = JSON.parse(localDraft);
-          if (data.html || data.markdown) {
-            const content = data.html || markdownToHtml(data.markdown);
+          if (data.markdown) {
+            const content = markdownToHtml(data.markdown);
             editor?.commands.setContent(content);
             setMarkdownInput(data.markdown || "");
             setSavedAt(data.updatedAt);
@@ -224,10 +243,18 @@ export default function MarkdownEditor() {
     await importMarkdown(text);
   }
 
-  async function handleImageFile(file: File) {
+  async function handleImageFile(file: File, pos?: number) {
     if (!editor) {
       return;
     }
+
+    const insertImage = (src: string, alt: string) => {
+      if (pos !== undefined) {
+        editor.chain().focus().insertContentAt(pos, { type: 'image', attrs: { src, alt } }).run();
+      } else {
+        editor.chain().focus().setImage({ src, alt }).run();
+      }
+    };
 
     try {
       setStatusMessage(`Uploading ${file.name} to server...`);
@@ -244,18 +271,25 @@ export default function MarkdownEditor() {
       }
 
       const data = await response.json();
-      editor.chain().focus().setImage({ src: data.url, alt: file.name }).run();
+      insertImage(data.url, file.name);
       setStatusMessage(`Uploaded and inserted ${file.name} into the editor.`);
     } catch (error) {
       console.error("Image upload failed, falling back to local base64 preview:", error);
       // Fallback to base64 if backend fails
       const dataUrl = await readFileAsDataUrl(file);
-      editor.chain().focus().setImage({ src: dataUrl, alt: file.name }).run();
+      insertImage(dataUrl, file.name);
       setStatusMessage(`Upload failed. Inserted ${file.name} as base64 instead.`);
     }
   }
 
-  async function saveDraft() {
+  async function handleManualSave() {
+    if (!editor) return;
+    const html = editor.getHTML();
+    await persistDraft(html);
+    setStatusMessage("Draft saved manually.");
+  }
+
+  async function exportMarkdown() {
     if (!editor) {
       return;
     }
@@ -264,9 +298,6 @@ export default function MarkdownEditor() {
     const markdown = htmlToMarkdown(html);
     const updatedAt = new Date().toISOString();
     const filename = `edited-draft-${updatedAt.slice(0, 19).replaceAll(":", "-")}.md`;
-
-    // Persist to server + localStorage
-    await persistDraft(html);
 
     // Trigger download
     const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
@@ -279,7 +310,15 @@ export default function MarkdownEditor() {
     window.URL.revokeObjectURL(url);
 
     setDownloadedFilename(filename);
-    setStatusMessage("Draft saved to server and downloaded locally.");
+    setStatusMessage("Markdown exported locally.");
+  }
+
+  function handleReset() {
+    const defaultMarkdown = "# Paste markdown here\n\nStart with markdown text or upload a `.md` file.";
+    setMarkdownInput(defaultMarkdown);
+    editor?.commands.setContent(markdownToHtml(defaultMarkdown));
+    setStatusMessage("Editor reset to default state.");
+    setIsImportOpen(true);
   }
 
   return (
@@ -309,28 +348,27 @@ export default function MarkdownEditor() {
               >
                 Import markdown
               </button>
-              <label className="cursor-pointer rounded-full bg-zinc-950 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-zinc-800">
-                Add image
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={async (event) => {
-                    const file = event.target.files?.[0];
-                    if (file) {
-                      await handleImageFile(file);
-                    }
-                    event.target.value = "";
-                  }}
-                />
-              </label>
               <button
                 type="button"
-                onClick={saveDraft}
-                className="rounded-full bg-amber-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-amber-400"
+                onClick={handleManualSave}
+                className="rounded-full bg-blue-500 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-400"
               >
                 Save draft
               </button>
+              <button
+                type="button"
+                onClick={handleReset}
+                className="rounded-full border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-medium text-red-600 transition hover:bg-red-100"
+              >
+                Reset
+              </button>
+              {/* <button
+                type="button"
+                onClick={exportMarkdown}
+                className="rounded-full bg-amber-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-amber-400"
+              >
+                Export Markdown
+              </button> */}
             </div>
           </div>
 
@@ -372,7 +410,7 @@ export default function MarkdownEditor() {
           </aside>
 
           <div className="rounded-[2rem] border border-zinc-200 bg-white p-4 shadow-[0_18px_80px_rgba(24,24,27,0.08)] sm:p-6">
-            <div className="flex flex-wrap gap-2 border-b border-zinc-200 pb-4">
+            <div className="flex flex-wrap items-center gap-2 border-b border-zinc-200 pb-4">
               {toolbarActions.map((action) => (
                 <button
                   key={action.label}
@@ -383,10 +421,89 @@ export default function MarkdownEditor() {
                   {action.label}
                 </button>
               ))}
+              <div className="h-4 w-px bg-zinc-300 mx-1" />
+              <label className="cursor-pointer rounded-full border border-zinc-200 bg-white px-3 py-1.5 text-sm font-medium text-zinc-700 transition hover:bg-zinc-100">
+                Add image
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={async (event) => {
+                    const file = event.target.files?.[0];
+                    if (file) {
+                      await handleImageFile(file);
+                    }
+                    event.target.value = "";
+                  }}
+                />
+              </label>
             </div>
 
-            <div className="py-5">
+            <div className="py-5 relative">
               <EditorContent editor={editor} />
+              {editor && (
+                <FloatingMenu 
+                  editor={editor} 
+                  tippyOptions={{ duration: 100, placement: 'left', onHidden: () => setIsBlockMenuOpen(false) }} 
+                  className="flex items-start"
+                >
+                  <div className="relative flex flex-col">
+                    <button
+                      type="button"
+                      onClick={() => setIsBlockMenuOpen(!isBlockMenuOpen)}
+                      className="flex h-6 w-6 -ml-8 items-center justify-center rounded-md border border-zinc-200 bg-white text-zinc-500 shadow-sm transition hover:bg-zinc-50 hover:text-zinc-900"
+                      title="Add block"
+                    >
+                      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                    </button>
+                    {isBlockMenuOpen && (
+                      <div className="absolute top-0 left-8 z-10 w-48 rounded-xl border border-zinc-200 bg-white p-1.5 shadow-lg">
+                        <div className="px-2 py-1.5 text-xs font-semibold text-zinc-500 uppercase tracking-wider">Basic blocks</div>
+                        <button
+                          type="button"
+                          onClick={() => { editor.chain().focus().toggleHeading({ level: 1 }).run(); setIsBlockMenuOpen(false); }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-zinc-700 hover:bg-zinc-100"
+                        >
+                          <span className="font-serif text-zinc-900 font-bold">H1</span> Heading 1
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { editor.chain().focus().toggleHeading({ level: 2 }).run(); setIsBlockMenuOpen(false); }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-zinc-700 hover:bg-zinc-100"
+                        >
+                          <span className="font-serif text-zinc-900 font-semibold">H2</span> Heading 2
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { editor.chain().focus().toggleBulletList().run(); setIsBlockMenuOpen(false); }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-zinc-700 hover:bg-zinc-100"
+                        >
+                          <span className="text-zinc-900">•</span> Bullet List
+                        </button>
+                        <div className="my-1 h-px w-full bg-zinc-100" />
+                        <div className="px-2 py-1.5 text-xs font-semibold text-zinc-500 uppercase tracking-wider">Media</div>
+                        <label className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-zinc-700 hover:bg-zinc-100">
+                          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-zinc-900"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+                          Image
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={async (event) => {
+                              const file = event.target.files?.[0];
+                              if (file) {
+                                setIsBlockMenuOpen(false);
+                                await handleImageFile(file);
+                              }
+                              event.target.value = "";
+                            }}
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </div>
+                </FloatingMenu>
+              )}
             </div>
           </div>
         </section>
